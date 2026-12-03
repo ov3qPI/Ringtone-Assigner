@@ -1,0 +1,150 @@
+name: Signed APK release
+on:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      APP: mit.ringtoneassigner.q7m4k2
+      EXPECTED: c28ff01364eec5c46d21205d7e6eed8396095981c1cd473cd195e7b10abe2144
+      BUILD_TOOLS: '37.0.0'
+      NDK_VERSION: '27.3.13750724'
+      SCRIPT_ID: release_v20261203T040100Z
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate release identity and signing pair
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.RINGTONE_SIGNING_KEY }}
+          SIGNING_CERT: ${{ secrets.RINGTONE_SIGNING_CERT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          W=$(mktemp -d)
+          trap 'rm -rf "$W"' EXIT
+          [[ -n "$SIGNING_KEY" && -n "$SIGNING_CERT" ]]
+          printf '%s\n' "$SIGNING_KEY" > "$W/key.pem"
+          printf '%s\n' "$SIGNING_CERT" > "$W/cert.pem"
+          openssl pkey -in "$W/key.pem" -passin pass: -check -noout
+          openssl pkey -in "$W/key.pem" -passin pass: -pubout -outform DER > "$W/key.der"
+          openssl x509 -in "$W/cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER > "$W/cert.der"
+          cmp "$W/key.der" "$W/cert.der"
+          openssl x509 -in "$W/cert.pem" -checkend 0 -noout
+          [[ $(openssl x509 -in "$W/cert.pem" -outform DER | sha256sum | cut -d' ' -f1) == "$EXPECTED" ]]
+          python3 - <<'PY'
+          import os, re, xml.etree.ElementTree as ET
+          root=ET.parse("AndroidManifest.xml").getroot()
+          ns="{http://schemas.android.com/apk/res/android}"
+          version=root.attrib[ns+"versionName"]
+          code=root.attrib[ns+"versionCode"]
+          assert root.attrib["package"]==os.environ["APP"]
+          assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",version)
+          assert code.isdecimal() and int(code)>0
+          assert os.environ["GITHUB_REF_NAME"]=="v"+version, "Tag must match manifest versionName"
+          with open(os.environ["GITHUB_ENV"],"a") as f:
+              f.write(f"VERSION={version}\nVERSION_CODE={code}\n")
+          PY
+      - name: Compile and test current source
+        shell: bash
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/ringtone-build"
+          mkdir -p "$W"/{dex,package/lib/arm64-v8a,package/assets}
+          SDK="$ANDROID_HOME"
+          BT="$SDK/build-tools/$BUILD_TOOLS"
+          NDK="$SDK/ndk/$NDK_VERSION"
+          [[ -x "$BT/d8" && -f "$NDK/build/cmake/android.toolchain.cmake" ]]
+          kotlinc -version
+          "$BT/d8" --version
+          curl -fL --retry 3 https://dl.google.com/android/repository/platform-35_r02.zip -o "$W/platform.zip"
+          printf '%s  %s\n' 0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0 "$W/platform.zip" | sha256sum -c -
+          unzip -q "$W/platform.zip" '*/android.jar' -d "$W/sdk"
+          ANDROID_JAR=$(find "$W/sdk" -name android.jar -type f -print -quit)
+          [[ -s "$ANDROID_JAR" ]]
+          curl -fL --retry 3 https://github.com/dbry/WavPack/releases/download/5.9.0/wavpack-5.9.0.tar.xz -o "$W/wavpack.tar.xz"
+          printf '%s  %s\n' b5291bc4e6d69ebbd3da3800c5bf4a70f19bb92679b23e09b3b612c1e648d1ff "$W/wavpack.tar.xz" | sha256sum -c -
+          tar -xJf "$W/wavpack.tar.xz" -C "$W"
+          WV="$W/wavpack-5.9.0"
+          FLAGS=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF -DWAVPACK_BUILD_PROGRAMS=OFF -DWAVPACK_ENABLE_ASM=OFF -DWAVPACK_ENABLE_THREADS=OFF -DWAVPACK_ENABLE_DSD=ON -DWAVPACK_ENABLE_LEGACY=ON -DBUILD_TESTING=OFF)
+          cmake -S "$WV" -B "$W/host" -G Ninja "${FLAGS[@]}"
+          cmake --build "$W/host" --target wavpack --parallel 2
+          HOSTLIB=$(find "$W/host" -name libwavpack.a -type f -print -quit)
+          JDK=$(dirname "$(dirname "$(realpath "$(command -v javac)")")")
+          cc -O2 -I"$JDK/include" -I"$JDK/include/linux" -I"$WV/include" -DTEST_MAIN -o "$W/test-decode" src/wvdecode.c "$HOSTLIB" -lm
+          kotlinc src/Files.kt tests/FilesTest.kt -include-runtime -d "$W/tests.jar"
+          java -jar "$W/tests.jar"
+          for channels in 1 2; do
+            ffmpeg -v error -f lavfi -i sine=frequency=440:sample_rate=44100:duration=0.3 -ac "$channels" -c:a pcm_s16le "$W/test$channels.wav"
+            ffmpeg -v error -i "$W/test$channels.wav" -c:a wavpack -f wv "$W/.test$channels"
+            "$W/test-decode" "$W/.test$channels" "$W/decoded$channels.wav"
+            ffmpeg -v error -i "$W/test$channels.wav" -f s16le "$W/original$channels.pcm"
+            ffmpeg -v error -i "$W/decoded$channels.wav" -f s16le "$W/decoded$channels.pcm"
+            cmp "$W/original$channels.pcm" "$W/decoded$channels.pcm"
+          done
+          printf bad > "$W/invalid.wv"
+          if "$W/test-decode" "$W/invalid.wv" "$W/invalid.wav"; then exit 1; fi
+          cmake -S "$WV" -B "$W/target" -G Ninja "${FLAGS[@]}" -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON
+          cmake --build "$W/target" --target wavpack --parallel 2
+          WVLIB=$(find "$W/target" -name libwavpack.a -type f -print -quit)
+          LLVM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          LIB="$W/package/lib/arm64-v8a/libwvdecode.so"
+          "$LLVM/aarch64-linux-android30-clang" -O2 -I"$WV/include" -fPIC -shared -fvisibility=hidden -Wl,--no-undefined,-z,max-page-size=16384,-soname,libwvdecode.so -o "$LIB" src/wvdecode.c "$WVLIB" -lm
+          "$LLVM/llvm-strip" --strip-unneeded "$LIB"
+          "$LLVM/llvm-readelf" -d "$LIB" | tee "$W/native-deps.txt"
+          if grep NEEDED "$W/native-deps.txt" | grep -Ev '\[(libc\.so|libm\.so|libdl\.so)\]'; then exit 1; fi
+          cp "$WV/license.txt" "$W/package/assets/wavpack-license.txt" 2>/dev/null || cp "$WV/COPYING" "$W/package/assets/wavpack-license.txt"
+          cp LICENSE "$W/package/assets/app-license.txt"
+          kotlinc src/Files.kt src/ToneProvider.kt src/MainActivity.kt -classpath "$ANDROID_JAR" -jvm-target 1.8 -no-reflect -include-runtime -d "$W/app.jar"
+          "$BT/d8" --release --min-api 30 --lib "$ANDROID_JAR" --output "$W/dex" "$W/app.jar"
+          cp "$W"/dex/classes*.dex "$W/package/"
+          "$BT/aapt2" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml -o "$W/base.apk"
+          (cd "$W/package"; zip -q -r ../base.apk classes*.dex lib assets)
+          "$BT/zipalign" -f -P 16 4 "$W/base.apk" "$W/aligned.apk"
+      - name: Sign and verify APK
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.RINGTONE_SIGNING_KEY }}
+          SIGNING_CERT: ${{ secrets.RINGTONE_SIGNING_CERT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          W="$RUNNER_TEMP/ringtone-build"
+          K=$(mktemp -d)
+          trap 'rm -rf "$K"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$K/key.pem"
+          printf '%s\n' "$SIGNING_CERT" > "$K/cert.pem"
+          openssl pkcs8 -topk8 -nocrypt -in "$K/key.pem" -passin pass: -outform DER -out "$K/key.pk8"
+          BT="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          APK="$W/ringtone_assigner_v$(date -u +%Y%m%dT%H%M%SZ).apk"
+          "$BT/apksigner" sign --key "$K/key.pk8" --cert "$K/cert.pem" --out "$APK" "$W/aligned.apk"
+          "$BT/zipalign" -c -P 16 4 "$APK"
+          "$BT/apksigner" verify --verbose --print-certs "$APK" | tee "$W/signature.txt"
+          [[ $(awk '/^Number of signers: / {print $NF}' "$W/signature.txt") == 1 ]]
+          ACTUAL=$(awk '/^Signer #1 certificate SHA-256 digest: / || /^V[0-9]+(\.[0-9]+)? Signer: certificate SHA-256 digest: / {print tolower($NF)}' "$W/signature.txt" | sort -u)
+          [[ "$ACTUAL" == "$EXPECTED" ]]
+          "$BT/aapt" dump badging "$APK" > "$W/badging.txt"
+          grep -F "package: name='$APP' versionCode='$VERSION_CODE' versionName='$VERSION'" "$W/badging.txt"
+          unzip -tq "$APK"
+          (cd "$W"; sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
+          printf 'APK=%s\n' "$APK" >> "$GITHUB_ENV"
+      - name: Publish verified release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" "$APK" "$APK.sha256" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Ringtone Assigner $VERSION" --generate-notes
+      - name: Clean temporary build files
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/ringtone-build"
