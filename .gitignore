@@ -1,0 +1,9 @@
+work/
+*.apk
+*.pem
+*.pk8
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.log
