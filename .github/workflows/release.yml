@@ -17,7 +17,7 @@ jobs:
       EXPECTED: c28ff01364eec5c46d21205d7e6eed8396095981c1cd473cd195e7b10abe2144
       BUILD_TOOLS: '37.0.0'
       NDK_VERSION: '27.3.13750724'
-      SCRIPT_ID: release_v20261203T040100Z
+      SCRIPT_ID: release_v20261203T041000Z
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -54,6 +54,15 @@ jobs:
           with open(os.environ["GITHUB_ENV"],"a") as f:
               f.write(f"VERSION={version}\nVERSION_CODE={code}\n")
           PY
+      - name: Install audio test dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version
       - name: Compile and test current source
         shell: bash
         run: |
